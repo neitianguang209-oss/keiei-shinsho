@@ -2031,14 +2031,33 @@ let pushTimer = null, syncing = false;
 const syncEl = document.getElementById("sync"), syncTxt = document.getElementById("synctxt");
 function syncStatus(kind, text) { syncEl.className = "sync " + kind; syncTxt.textContent = text; }
 function schedulePush() { clearTimeout(pushTimer); pushTimer = setTimeout(push, 1500); }
-async function sb(path, body) {
-  if (SANDBOX) return body ? null : [];
-  const r = await fetch(SB_URL + path, { method: body ? "POST" : "GET", headers: { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
-  if (!r.ok) throw new Error(r.status + " " + await r.text());
+// 同期は合言葉で守る(家計簿・就活アプリと共通)。下の同期の表示を押すと入れられる
+const PASS_KEY = "jibun-note:key";
+const getPass = () => { try { return localStorage.getItem(PASS_KEY) || ""; } catch (e) { return ""; } };
+let passWrong = false;
+function askPass() {
+  const v = (window.prompt(passWrong ? "合言葉がちがうようです。もう一度入れてください" : "合言葉を入れてください(合言葉入りのリンクを貼ってもOK)") || "").trim();
+  if (!v) return false;
+  const m = v.match(/[#&]k=([^&\s]+)/);
+  let key = v;
+  if (m) { try { key = decodeURIComponent(m[1]); } catch (e) { key = m[1]; } }
+  try { localStorage.setItem(PASS_KEY, key); } catch (e) {}
+  passWrong = false;
+  return true;
+}
+const NEED_PASS = "ここを押して合言葉を入れると同期します";
+async function cloud(items) {
+  if (SANDBOX) return [];
+  const r = await fetch(SB_URL + "/rest/v1/rpc/shinsho_progress_sync", { method: "POST", headers: { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ p_key: getPass(), p_book: BOOK_ID, p_items: items, p_device: DEVICE }) });
+  if (!r.ok) {
+    const t = await r.text();
+    if (t.includes("bad key")) { passWrong = true; throw new Error("bad key"); }
+    throw new Error(r.status + " " + t);
+  }
   return r.json();
 }
-async function pull() {
-  const rows = await sb(`/rest/v1/shinsho_progress?book_id=eq.${encodeURIComponent(BOOK_ID)}&select=item_key,value,ts,device`);
+function merge(rows) {
   let changed = false;
   for (const r of rows) {
     const cur = store.items[r.item_key];
@@ -2048,21 +2067,24 @@ async function pull() {
   if (changed) saveLocal();
   return changed;
 }
+async function pull() { return merge(await cloud([])); }
 async function push() {
   if (SANDBOX) return;
   const dirty = Object.entries(store.items).filter(([, it]) => it.dirty);
   if (!dirty.length) return;
+  if (!getPass()) { syncStatus("off", NEED_PASS); return; }
   if (!navigator.onLine) { syncStatus("off", "オフライン。記録は端末に保存し、つながったら送ります"); return; }
   const sentTs = {};
   const payload = dirty.map(([k, it]) => { sentTs[k] = it.ts; return { k, v: it.v, ts: it.ts }; });
   try {
-    await sb("/rest/v1/rpc/shinsho_progress_push", { p_book: BOOK_ID, p_items: payload, p_device: DEVICE });
+    await cloud(payload);
     for (const k in sentTs) if (store.items[k] && store.items[k].ts === sentTs[k]) store.items[k].dirty = false;
     saveLocal(); syncStatus("ok", "同期ずみ " + new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }));
-  } catch (e) { syncStatus("off", "同期できませんでした。記録は端末に残っています"); }
+  } catch (e) { syncStatus("off", e.message === "bad key" ? NEED_PASS : "同期できませんでした。記録は端末に残っています"); }
 }
 async function syncAll(reason) {
   if (SANDBOX) { syncStatus("", "試し読み(同期しません)"); return; }
+  if (!getPass()) { syncStatus("off", NEED_PASS); return; }
   if (syncing) return; syncing = true;
   try {
     if (!navigator.onLine) { syncStatus("off", "オフライン。端末に保存した内容で読めます"); return; }
@@ -2070,9 +2092,11 @@ async function syncAll(reason) {
     await push();
     syncStatus("ok", "同期ずみ " + new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }));
     if (changed) { applyFsColors(); renderHome(); if (reason === "resume") maybeOfferRemote(); }
-  } catch (e) { syncStatus("off", "同期できませんでした。端末に保存した内容で読めます"); }
+  } catch (e) { syncStatus("off", e.message === "bad key" ? NEED_PASS : "同期できませんでした。端末に保存した内容で読めます"); }
   finally { syncing = false; }
 }
+syncEl.style.cursor = "pointer";
+syncEl.addEventListener("click", () => { if ((!getPass() || passWrong) ? askPass() : true) syncAll("tap"); });
 window.addEventListener("online", () => syncAll("online"));
 window.addEventListener("offline", () => syncStatus("off", "オフライン。記録は端末に保存し、つながったら送ります"));
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncAll("resume"); else { savePos(true); push(); } });
